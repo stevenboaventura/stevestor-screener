@@ -1,20 +1,31 @@
 #!/usr/bin/env python3
 """
-SteVestor Screener v2 — Algoritmo de descoberta de tickers
-Corre semanalmente, varre US + Europa, pontua por crescimento + qualidade,
-e identifica candidatos a oportunidade (qualidade + preço deprimido + sem
-red flags). Grava tudo no Supabase, nunca apaga scans antigos — cada ticker
-que já foi candidato fica rastreável para sempre via a view
-screener_candidatos_historico (ver supabase/screener_schema_v2.sql).
+SteVestor Screener v3 — Descoberta de tickers (fusão do motor de scoring +
+sinais de oportunidade)
+
+Pipeline em 3 fases:
+  Stage 1 — Quick scan (.info) em todo o universo → pré-filtro básico
+  Stage 2 — Deep analysis (financial statements) → tendências, SBC, ROIC,
+            earnings quality, Rule of 40 (corre só para quem passou o
+            pré-filtro de market cap/volume/setor do stage 1)
+  Stage 3 — Scoring por percentil dentro de cada fase de maturidade, depois
+            sinais de oportunidade (drawdown vs. qualidade, P/S vs. histórico
+            próprio, crescimento implícito via DCF reverso, owner FCF yield,
+            diluição) e red flags. candidato = ≥1 sinal e 0 red flags.
+
+Nunca apaga scans antigos — cada ticker que já foi candidato fica
+rastreável para sempre via a view screener_candidatos_historico
+(ver supabase/screener_schema_v2.sql), mesmo que saia e volte a entrar.
 
 Uso:
-  python screener.py                    # Corre o scan completo
-  python screener.py --universo us      # Só US
-  python screener.py --universo europa  # Só Europa
-  python screener.py --dry-run          # Não grava no Supabase, exporta CSV
+  python screener.py                          # Scan completo US + Europa
+  python screener.py --universo us            # Só US
+  python screener.py --universo europa        # Só Europa
+  python screener.py --dry-run                # Não grava no Supabase, exporta CSV
   python screener.py --tickers AAPL,RKLB,NVO  # Testar tickers específicos
-  python screener.py --no-explicacao    # Salta a chamada à Anthropic API
-  python screener.py --no-email         # Não envia email de notificação
+  python screener.py --skip-deep              # Salta stage 2 (mais rápido, scoring menos rico)
+  python screener.py --no-explicacao          # Salta a chamada à Anthropic API
+  python screener.py --no-email               # Não envia email de notificação
 """
 
 import os
@@ -31,9 +42,9 @@ import pandas as pd
 import numpy as np
 import yfinance as yf
 
-# ---------------------------------------------------------------------------
-# Configuração
-# ---------------------------------------------------------------------------
+# ═══════════════════════════════════════════════════════════════════════
+# CONFIGURAÇÃO
+# ═══════════════════════════════════════════════════════════════════════
 
 logging.basicConfig(
     level=logging.INFO,
@@ -44,7 +55,10 @@ log = logging.getLogger("screener")
 
 # Supabase — ler das env vars (Railway injeta estas)
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "")
-SUPABASE_KEY = os.environ.get("SUPABASE_SERVICE_KEY", "") or os.environ.get("SUPABASE_KEY", "")
+SUPABASE_KEY = (
+    os.environ.get("SUPABASE_SERVICE_KEY", "")
+    or os.environ.get("SUPABASE_KEY", "")
+)
 
 # Anthropic — para explicações em linguagem simples dos candidatos
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
@@ -58,57 +72,99 @@ RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "")
 ALERT_EMAIL = os.environ.get("ALERT_EMAIL", "")
 FROM_EMAIL = "SteVestor <onboarding@resend.dev>"
 
-# Thresholds mínimos por fase
+# ── Pré-filtros globais ──
+MIN_MARKET_CAP = 300_000_000   # $300M
+MIN_AVG_VOLUME = 100_000
+EXCLUDED_SECTORS = {"Financial Services"}
+
+# ── Thresholds mínimos por fase (calibrados para o scoring por percentil) ──
 THRESHOLDS = {
     "pre_lucro": {
-        "revenue_growth": 0.20,
-        "gross_margin": 0.35,
-        "min_score": 55,
-        "max_debt_equity": 3.0,
+        "revenue_growth": 0.15,
+        "gross_margin": 0.30,
+        "min_score": 45,
+        "max_debt_equity": 4.0,
     },
     "crescimento": {
-        "revenue_growth": 0.10,
-        "gross_margin": 0.30,
-        "min_score": 50,
-        "max_debt_equity": 2.0,
+        "revenue_growth": 0.08,
+        "gross_margin": 0.25,
+        "min_score": 40,
+        "max_debt_equity": 2.5,
     },
     "madura": {
-        "revenue_growth": 0.03,
-        "gross_margin": 0.25,
-        "min_score": 45,
-        "max_debt_equity": 1.5,
+        "revenue_growth": 0.02,
+        "gross_margin": 0.20,
+        "min_score": 38,
+        "max_debt_equity": 2.0,
     },
 }
 
-# Pré-filtros globais
-MIN_MARKET_CAP = 300_000_000  # $300M
-MIN_AVG_VOLUME = 100_000
+# ── Pesos do scoring por fase (inclui ROIC em crescimento/madura — não em
+#    pré-lucro, onde o ROIC raramente é significativo) ──
+WEIGHTS = {
+    "pre_lucro": {
+        "revenue_growth":     0.20,
+        "rev_acceleration":   0.10,
+        "gross_margin":       0.15,
+        "gross_margin_trend": 0.05,
+        "op_margin_trend":    0.10,
+        "liquidity":          0.10,
+        "momentum":           0.10,
+        "rule_of_40":         0.05,
+        "sbc_penalty":        0.05,
+        "earnings_quality":   0.05,
+        "rev_cagr_3y":        0.05,
+    },
+    "crescimento": {
+        "revenue_growth":     0.15,
+        "rev_acceleration":   0.08,
+        "rev_cagr_3y":        0.07,
+        "gross_margin":       0.10,
+        "gross_margin_trend": 0.05,
+        "fcf_margin":         0.10,
+        "roe":                0.05,
+        "roic":               0.08,
+        "rule_of_40":         0.08,
+        "earnings_quality":   0.07,
+        "sbc_penalty":        0.05,
+        "valuation":          0.08,
+        "momentum":           0.04,
+    },
+    "madura": {
+        "roe":                0.10,
+        "roic":               0.08,
+        "fcf_margin":         0.15,
+        "fcf_yield":          0.10,
+        "earnings_quality":   0.10,
+        "revenue_growth":     0.08,
+        "rev_cagr_3y":        0.05,
+        "gross_margin":       0.08,
+        "gross_margin_trend": 0.04,
+        "valuation":          0.10,
+        "sbc_penalty":        0.05,
+        "health":             0.05,
+        "momentum":           0.02,
+    },
+}
 
-# Sectores a excluir (métricas fundamentais não comparáveis)
-EXCLUDED_SECTORS = {"Financial Services"}
-
-# Máximo de threads para yfinance
 MAX_WORKERS = 10
+REQUEST_DELAY = 0.3
 
-# Delay entre requests para não ser rate-limited
-REQUEST_DELAY = 0.3  # segundos
-
-# Parâmetros do DCF reverso (stage 3)
+# Parâmetros do DCF reverso (stage 3 — sinais de oportunidade)
 DCF_ANOS = 5
 DCF_TAXA_DESCONTO = 0.09
 DCF_CRESCIMENTO_TERMINAL = 0.025
 
 
-# ---------------------------------------------------------------------------
-# 1. Obter universo de tickers
-# ---------------------------------------------------------------------------
+# ═══════════════════════════════════════════════════════════════════════
+# 1. UNIVERSO DE TICKERS
+# ═══════════════════════════════════════════════════════════════════════
 
 def get_sp500_tickers() -> list[str]:
     """S&P 500 via Wikipedia."""
     try:
         tables = pd.read_html("https://en.wikipedia.org/wiki/List_of_S%26P_500_companies")
-        df = tables[0]
-        tickers = df["Symbol"].str.replace(".", "-", regex=False).tolist()
+        tickers = tables[0]["Symbol"].str.replace(".", "-", regex=False).tolist()
         log.info(f"S&P 500: {len(tickers)} tickers")
         return tickers
     except Exception as e:
@@ -133,8 +189,9 @@ def get_nasdaq100_tickers() -> list[str]:
 
 
 def get_russell2000_tickers() -> list[str]:
-    """Russell 2000 via holdings públicos do ETF IWM (iShares).
-    Fallback: lista vazia (o universo US já cobre S&P500+Nasdaq100)."""
+    """Russell 2000 via holdings públicos do ETF IWM (iShares) — mais
+    fiável que a tabela da Wikipedia, que costuma estar incompleta ou em
+    falta. Fallback: lista vazia (o universo US já cobre S&P500+Nasdaq100)."""
     try:
         import requests as req
         url = (
@@ -168,7 +225,7 @@ def get_stoxx600_tickers() -> list[str]:
     scraping da Wikipedia, que raramente tem a tabela completa com tickers
     yfinance-compatíveis)."""
     european_blue_chips = [
-        # UK — FTSE 100
+        # UK — FTSE 100 + extras
         "AZN.L", "SHEL.L", "ULVR.L", "HSBA.L", "BP.L", "GSK.L", "RIO.L",
         "LSEG.L", "DGE.L", "REL.L", "BATS.L", "PRU.L", "NG.L", "VOD.L",
         "AAL.L", "LLOY.L", "BARC.L", "STAN.L", "ABF.L", "CRH.L",
@@ -247,12 +304,12 @@ def build_universe(scope: str = "all") -> list[str]:
     return sorted(tickers)
 
 
-# ---------------------------------------------------------------------------
-# 2. Fetch de dados fundamentais via yfinance (stage 1 — barato, em massa)
-# ---------------------------------------------------------------------------
+# ═══════════════════════════════════════════════════════════════════════
+# 2. STAGE 1 — QUICK SCAN  (.info only)
+# ═══════════════════════════════════════════════════════════════════════
 
-def fetch_ticker_data(ticker: str) -> Optional[dict]:
-    """Busca dados fundamentais de um ticker via yfinance."""
+def fetch_ticker_info(ticker: str) -> Optional[dict]:
+    """Busca dados básicos via yfinance .info (stage 1)."""
     try:
         time.sleep(REQUEST_DELAY)
         t = yf.Ticker(ticker)
@@ -282,33 +339,26 @@ def fetch_ticker_data(ticker: str) -> Optional[dict]:
             "country": info.get("country", ""),
             "market_cap": market_cap,
             "shares_outstanding": info.get("sharesOutstanding"),
-            # Crescimento
             "revenue_growth": info.get("revenueGrowth"),
             "earnings_growth": info.get("earningsGrowth"),
-            # Margens
             "gross_margin": info.get("grossMargins"),
             "operating_margin": info.get("operatingMargins"),
             "profit_margin": info.get("profitMargins"),
-            # Rentabilidade
             "roe": info.get("returnOnEquity"),
             "roa": info.get("returnOnAssets"),
-            # Valuation
             "forward_pe": info.get("forwardPE"),
             "trailing_pe": info.get("trailingPE"),
             "ev_ebitda": info.get("enterpriseToEbitda"),
             "ps_ratio": info.get("priceToSalesTrailing12Months"),
             "pb_ratio": info.get("priceToBook"),
-            # FCF
             "free_cashflow": info.get("freeCashflow"),
             "operating_cashflow": info.get("operatingCashflow"),
             "revenue": info.get("totalRevenue"),
             "net_income": info.get("netIncomeToCommon"),
-            # Saúde financeira
             "debt_equity": info.get("debtToEquity"),
             "current_ratio": info.get("currentRatio"),
             "total_cash": info.get("totalCash"),
             "total_debt": info.get("totalDebt"),
-            # Preço
             "price": info.get("currentPrice") or info.get("previousClose"),
             "fifty_two_week_low": info.get("fiftyTwoWeekLow"),
             "fifty_two_week_high": info.get("fiftyTwoWeekHigh"),
@@ -326,27 +376,24 @@ def fetch_ticker_data(ticker: str) -> Optional[dict]:
             data["fcf_yield"] = None
 
         return data
-
     except Exception as e:
         log.debug(f"Erro ao buscar {ticker}: {e}")
         return None
 
 
-def fetch_all_data(tickers: list[str], workers: int = MAX_WORKERS) -> list[dict]:
-    """Busca dados de todos os tickers em paralelo (stage 1)."""
+def fetch_all_stage1(tickers: list[str], workers: int = MAX_WORKERS) -> list[dict]:
+    """Stage 1: busca .info de todos os tickers em paralelo."""
     results = []
     total = len(tickers)
     completed = 0
     failed = 0
 
-    log.info(f"[Stage 1] A buscar dados fundamentais de {total} tickers ({workers} threads)...")
+    log.info(f"[STAGE 1] A buscar dados de {total} tickers ({workers} threads)...")
 
     with ThreadPoolExecutor(max_workers=workers) as executor:
-        futures = {executor.submit(fetch_ticker_data, t): t for t in tickers}
-
+        futures = {executor.submit(fetch_ticker_info, t): t for t in tickers}
         for future in as_completed(futures):
             completed += 1
-            ticker = futures[future]
             try:
                 data = future.result()
                 if data:
@@ -357,24 +404,293 @@ def fetch_all_data(tickers: list[str], workers: int = MAX_WORKERS) -> list[dict]
                 failed += 1
 
             if completed % 100 == 0:
-                log.info(
-                    f"Progresso: {completed}/{total} "
-                    f"({len(results)} válidos, {failed} excluídos)"
-                )
+                log.info(f"  Progresso: {completed}/{total} ({len(results)} válidos, {failed} excluídos)")
 
-    log.info(
-        f"[Stage 1] Completo: {len(results)} tickers válidos de {total} "
-        f"({failed} excluídos no pré-filtro)"
-    )
+    log.info(f"[STAGE 1] Completo: {len(results)} válidos de {total} ({failed} excluídos no pré-filtro)")
     return results
 
 
-# ---------------------------------------------------------------------------
-# 3. Classificação de maturidade
-# ---------------------------------------------------------------------------
+# ═══════════════════════════════════════════════════════════════════════
+# 3. STAGE 2 — DEEP ANALYSIS  (financial statements)
+# ═══════════════════════════════════════════════════════════════════════
+
+def _safe_val(df, label, col_idx=0):
+    """Extrai valor de um DataFrame de financial statement de forma segura."""
+    if df is None or df.empty:
+        return None
+    aliases = {
+        "Total Revenue": ["Total Revenue", "TotalRevenue", "Revenue"],
+        "Gross Profit": ["Gross Profit", "GrossProfit"],
+        "Operating Income": ["Operating Income", "OperatingIncome", "EBIT"],
+        "EBIT": ["EBIT", "Operating Income", "OperatingIncome"],
+        "Net Income": ["Net Income", "NetIncome", "Net Income Common Stockholders",
+                        "NetIncomeCommonStockholders"],
+        "Pretax Income": ["Pretax Income", "PretaxIncome"],
+        "Tax Provision": ["Tax Provision", "TaxProvision"],
+        "EBITDA": ["EBITDA", "Normalized EBITDA", "NormalizedEBITDA"],
+        "Stock Based Compensation": ["Stock Based Compensation",
+                                      "StockBasedCompensation",
+                                      "Share Based Compensation"],
+        "Free Cash Flow": ["Free Cash Flow", "FreeCashFlow"],
+        "Operating Cash Flow": ["Operating Cash Flow", "OperatingCashFlow",
+                                 "Cash Flow From Continuing Operating Activities",
+                                 "CashFlowFromContinuingOperatingActivities"],
+        "Capital Expenditure": ["Capital Expenditure", "CapitalExpenditure"],
+        "Total Debt": ["Total Debt", "TotalDebt"],
+        "Stockholders Equity": ["Stockholders Equity", "StockholdersEquity",
+                                 "Total Stockholder Equity", "Common Stock Equity",
+                                 "CommonStockEquity"],
+        "Total Assets": ["Total Assets", "TotalAssets"],
+        "Research And Development": ["Research And Development",
+                                      "ResearchAndDevelopment",
+                                      "Research Development"],
+    }
+
+    names_to_try = aliases.get(label, [label])
+    for name in names_to_try:
+        if name in df.index:
+            try:
+                val = df.iloc[df.index.get_loc(name), col_idx]
+                if pd.notna(val):
+                    return float(val)
+            except (IndexError, KeyError):
+                pass
+    return None
+
+
+def _get_revenue_series(income_stmt) -> list[Optional[float]]:
+    """Extrai série de receita (mais recente primeiro) do income statement."""
+    if income_stmt is None or income_stmt.empty:
+        return []
+    revs = []
+    for i in range(min(4, income_stmt.shape[1])):
+        revs.append(_safe_val(income_stmt, "Total Revenue", i))
+    return revs
+
+
+def _calc_cagr(newest: float, oldest: float, years: int) -> Optional[float]:
+    """Calcula CAGR dado valor mais recente, mais antigo e nº de anos."""
+    if oldest is None or newest is None or oldest <= 0 or years <= 0:
+        return None
+    return (newest / oldest) ** (1 / years) - 1
+
+
+def _calc_trend(values: list[Optional[float]]) -> Optional[str]:
+    """Dado uma lista de valores (mais recente primeiro), retorna tendência."""
+    clean = [v for v in values if v is not None]
+    if len(clean) < 2:
+        return None
+    mid = len(clean) // 2
+    recent_avg = np.mean(clean[:mid]) if mid > 0 else clean[0]
+    older_avg = np.mean(clean[mid:])
+    if older_avg == 0:
+        return "stable"
+    change = (recent_avg - older_avg) / abs(older_avg)
+    if change > 0.05:
+        return "improving"
+    elif change < -0.05:
+        return "declining"
+    return "stable"
+
+
+def _compute_roic(income, balance, row: dict) -> Optional[float]:
+    """ROIC = NOPAT / Capital Investido. NOPAT ≈ EBIT * (1 - taxa de imposto
+    efetiva, estimada via Tax Provision/Pretax Income quando disponível,
+    senão 21% por omissão). Capital investido ≈ Dívida total + Capital
+    próprio - Caixa (caixa/dívida vêm do stage 1, já presentes em `row`).
+    Reaproveita os demonstrativos já obtidos no stage 2 (sem chamadas extra
+    à API)."""
+    try:
+        ebit = _safe_val(income, "EBIT", 0)
+        if ebit is None:
+            return None
+
+        tax_rate = 0.21
+        pretax = _safe_val(income, "Pretax Income", 0)
+        tax_exp = _safe_val(income, "Tax Provision", 0)
+        if pretax and tax_exp is not None and pretax != 0:
+            implied_rate = tax_exp / pretax
+            if 0 <= implied_rate <= 0.5:
+                tax_rate = implied_rate
+
+        nopat = ebit * (1 - tax_rate)
+
+        equity = _safe_val(balance, "Stockholders Equity", 0)
+        if equity is None:
+            return None
+
+        total_debt = row.get("total_debt") or 0
+        total_cash = row.get("total_cash") or 0
+        invested_capital = total_debt + equity - total_cash
+        if invested_capital <= 0:
+            return None
+
+        return float(nopat / invested_capital)
+    except Exception:
+        return None
+
+
+def fetch_deep_data(ticker: str, row: dict) -> Optional[dict]:
+    """Stage 2: busca demonstrações financeiras para análise profunda —
+    tendências, qualidade dos resultados e ROIC."""
+    try:
+        time.sleep(REQUEST_DELAY)
+        t = yf.Ticker(ticker)
+
+        try:
+            income = t.income_stmt
+        except Exception:
+            income = getattr(t, "financials", None)
+
+        try:
+            cashflow = t.cash_flow
+        except Exception:
+            cashflow = getattr(t, "cashflow", None)
+
+        try:
+            balance = t.balance_sheet
+        except Exception:
+            balance = getattr(t, "balance_sheet", None)
+
+        result = {"ticker": ticker}
+
+        # ── Série de receita (3 anos) ──
+        rev_series = _get_revenue_series(income)
+
+        if len(rev_series) >= 2 and rev_series[0] and rev_series[1] and rev_series[1] > 0:
+            result["rev_growth_prior"] = (rev_series[0] / rev_series[1]) - 1
+        else:
+            result["rev_growth_prior"] = None
+
+        if len(rev_series) >= 3 and rev_series[1] and rev_series[2] and rev_series[2] > 0:
+            result["rev_growth_2y_ago"] = (rev_series[1] / rev_series[2]) - 1
+        else:
+            result["rev_growth_2y_ago"] = None
+
+        if len(rev_series) >= 4 and rev_series[0] and rev_series[3]:
+            result["revenue_cagr_3y"] = _calc_cagr(rev_series[0], rev_series[3], 3)
+        elif len(rev_series) >= 3 and rev_series[0] and rev_series[2]:
+            result["revenue_cagr_3y"] = _calc_cagr(rev_series[0], rev_series[2], 2)
+        else:
+            result["revenue_cagr_3y"] = None
+
+        rg_current = result.get("rev_growth_prior")
+        rg_prior = result.get("rev_growth_2y_ago")
+        if rg_current is not None and rg_prior is not None:
+            result["rev_acceleration"] = rg_current - rg_prior
+        else:
+            result["rev_acceleration"] = None
+
+        # ── Tendência margem bruta ──
+        gp_series = []
+        for i in range(min(4, income.shape[1] if income is not None else 0)):
+            gp = _safe_val(income, "Gross Profit", i)
+            rev = _safe_val(income, "Total Revenue", i)
+            gp_series.append(gp / rev if gp is not None and rev and rev > 0 else None)
+        result["gross_margin_trend"] = _calc_trend(gp_series)
+
+        # ── Tendência margem operacional ──
+        op_series = []
+        for i in range(min(4, income.shape[1] if income is not None else 0)):
+            op = _safe_val(income, "Operating Income", i)
+            rev = _safe_val(income, "Total Revenue", i)
+            op_series.append(op / rev if op is not None and rev and rev > 0 else None)
+        result["op_margin_trend"] = _calc_trend(op_series)
+
+        # ── SBC como % da receita ──
+        sbc = _safe_val(cashflow, "Stock Based Compensation", 0)
+        rev_latest = rev_series[0] if rev_series else None
+        result["sbc_revenue_pct"] = sbc / rev_latest if sbc is not None and rev_latest and rev_latest > 0 else None
+
+        # ── Earnings quality: FCF / Net Income ──
+        fcf = _safe_val(cashflow, "Free Cash Flow", 0)
+        ni = _safe_val(income, "Net Income", 0)
+        result["earnings_quality"] = fcf / ni if fcf is not None and ni is not None and ni != 0 else None
+
+        # ── FCF margin trend ──
+        fcf_margin_series = []
+        cf_cols = cashflow.shape[1] if cashflow is not None and not cashflow.empty else 0
+        is_cols = income.shape[1] if income is not None and not income.empty else 0
+        for i in range(min(4, cf_cols, is_cols)):
+            f = _safe_val(cashflow, "Free Cash Flow", i)
+            r = _safe_val(income, "Total Revenue", i)
+            fcf_margin_series.append(f / r if f is not None and r and r > 0 else None)
+        result["fcf_margin_trend"] = _calc_trend(fcf_margin_series)
+
+        # ── Rule of 40 ──
+        rg = result.get("rev_growth_prior")
+        fcf_m = (fcf / rev_latest) if fcf is not None and rev_latest and rev_latest > 0 else None
+        result["rule_of_40"] = (rg * 100) + (fcf_m * 100) if rg is not None and fcf_m is not None else None
+
+        # ── R&D como % da receita ──
+        rd = _safe_val(income, "Research And Development", 0)
+        result["rd_revenue_pct"] = abs(rd) / rev_latest if rd is not None and rev_latest and rev_latest > 0 else None
+
+        # ── Debt trend ──
+        debt_series = []
+        equity_series = []
+        bs_cols = balance.shape[1] if balance is not None and not balance.empty else 0
+        for i in range(min(4, bs_cols)):
+            debt_series.append(_safe_val(balance, "Total Debt", i))
+            equity_series.append(_safe_val(balance, "Stockholders Equity", i))
+        result["debt_trend"] = _calc_trend(
+            [d / e if d and e and e > 0 else None for d, e in zip(debt_series, equity_series)]
+        )
+
+        # ── ROIC (reaproveita income/balance já obtidos) ──
+        result["roic"] = _compute_roic(income, balance, row)
+
+        return result
+
+    except Exception as e:
+        log.debug(f"Deep fetch erro {ticker}: {e}")
+        return None
+
+
+def fetch_all_stage2(tickers_data: list[dict], workers: int = MAX_WORKERS) -> list[dict]:
+    """Stage 2: busca dados profundos para quem passou o pré-filtro do stage 1."""
+    total = len(tickers_data)
+    log.info(f"[STAGE 2] Deep analysis de {total} candidatos ({workers} threads)...")
+
+    deep_map = {}
+
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = {executor.submit(fetch_deep_data, row["ticker"], row): row["ticker"] for row in tickers_data}
+        completed = 0
+        for future in as_completed(futures):
+            completed += 1
+            try:
+                result = future.result()
+                if result:
+                    deep_map[result["ticker"]] = result
+            except Exception:
+                pass
+            if completed % 50 == 0:
+                log.info(f"  Deep progress: {completed}/{total}")
+
+    enriched = 0
+    for row in tickers_data:
+        deep = deep_map.get(row["ticker"], {})
+        for key in (
+            "revenue_cagr_3y", "rev_acceleration", "rev_growth_prior",
+            "gross_margin_trend", "op_margin_trend", "fcf_margin_trend",
+            "sbc_revenue_pct", "earnings_quality", "rule_of_40",
+            "rd_revenue_pct", "debt_trend", "roic",
+        ):
+            if key in deep:
+                row[key] = deep[key]
+        if deep:
+            enriched += 1
+
+    log.info(f"[STAGE 2] Completo: {enriched}/{total} tickers enriched")
+    return tickers_data
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# 4. CLASSIFICAÇÃO DE FASE
+# ═══════════════════════════════════════════════════════════════════════
 
 def classify_phase(row: dict) -> str:
-    """Classifica o ticker por fase de maturidade."""
     net_income = row.get("net_income")
     revenue_growth = row.get("revenue_growth")
 
@@ -387,188 +703,197 @@ def classify_phase(row: dict) -> str:
     return "madura"
 
 
-# ---------------------------------------------------------------------------
-# 4. Scoring
-# ---------------------------------------------------------------------------
+# ═══════════════════════════════════════════════════════════════════════
+# 5. SCORING ENGINE — PERCENTILE-BASED (inclui ROIC)
+# ═══════════════════════════════════════════════════════════════════════
 
-def normalize_score(value: Optional[float], low: float, high: float) -> float:
-    """Normaliza um valor para 0-100. Valores fora do range são clipped."""
+def _percentile_rank(values: list[Optional[float]], value: Optional[float],
+                      higher_is_better: bool = True) -> float:
+    """Calcula o percentile rank (0-100) de um valor dentro de uma distribuição."""
     if value is None:
-        return 0
-    clipped = max(low, min(high, value))
-    return ((clipped - low) / (high - low)) * 100 if high != low else 50
+        return 25  # Score neutro-baixo para dados em falta
+    clean = [v for v in values if v is not None]
+    if not clean:
+        return 50
+    arr = np.array(clean)
+    if higher_is_better:
+        pct = np.sum(arr <= value) / len(arr) * 100
+    else:
+        pct = np.sum(arr >= value) / len(arr) * 100
+    return min(100, max(0, pct))
 
 
-def _momentum_score(row: dict) -> float:
-    """Posição no range de 52 semanas — preferimos meio do range (0.3-0.7),
-    penalizamos extremos (sobrecomprado ou em queda livre)."""
-    price = row.get("price")
-    low52 = row.get("fifty_two_week_low")
-    high52 = row.get("fifty_two_week_high")
-    if price and low52 and high52 and high52 > low52:
-        position = (price - low52) / (high52 - low52)
-        momentum = 100 - abs(position - 0.5) * 200
-        return max(0, momentum)
+def _trend_bonus(trend: Optional[str]) -> float:
+    """Bónus/penalização por tendência: improving=+10, stable=0, declining=-10."""
+    if trend == "improving":
+        return 10
+    elif trend == "declining":
+        return -10
     return 0
 
 
-def score_pre_lucro(row: dict) -> float:
-    scores = {}
-    scores["revenue_growth"] = normalize_score(row.get("revenue_growth"), 0.10, 0.80) * 0.35
-    scores["gross_margin"] = normalize_score(row.get("gross_margin"), 0.30, 0.80) * 0.20
-
-    op_margin = row.get("operating_margin")
-    if op_margin is not None:
-        scores["op_margin_trend"] = normalize_score(op_margin, -0.50, 0.0) * 0.15
+def _sbc_score(sbc_pct: Optional[float]) -> float:
+    """Score para SBC: quanto menor melhor. >20% = terrível, <5% = excelente."""
+    if sbc_pct is None:
+        return 50
+    if sbc_pct <= 0.03:
+        return 100
+    elif sbc_pct <= 0.05:
+        return 85
+    elif sbc_pct <= 0.10:
+        return 65
+    elif sbc_pct <= 0.15:
+        return 40
+    elif sbc_pct <= 0.20:
+        return 20
     else:
-        scores["op_margin_trend"] = 0
-
-    scores["liquidity"] = normalize_score(row.get("current_ratio"), 0.5, 5.0) * 0.15
-    scores["momentum"] = _momentum_score(row) * 0.15
-
-    return sum(scores.values())
+        return 5
 
 
-def score_crescimento(row: dict) -> float:
-    scores = {}
-    scores["revenue_growth"] = normalize_score(row.get("revenue_growth"), 0.10, 0.60) * 0.22
-    scores["gross_margin"] = normalize_score(row.get("gross_margin"), 0.30, 0.75) * 0.13
-    scores["fcf_margin"] = normalize_score(row.get("fcf_margin"), 0.0, 0.30) * 0.13
-    scores["roe"] = normalize_score(row.get("roe"), 0.05, 0.40) * 0.13
-    scores["roic"] = normalize_score(row.get("roic"), 0.05, 0.30) * 0.10
-    scores["acceleration"] = normalize_score(row.get("earnings_growth"), 0.0, 0.50) * 0.09
-    scores["momentum"] = _momentum_score(row) * 0.08
-
-    fwd_pe = row.get("forward_pe")
-    if fwd_pe and fwd_pe > 0:
-        scores["valuation"] = normalize_score(1 / fwd_pe, 1 / 60, 1 / 10) * 0.07
+def _earnings_quality_score(eq: Optional[float]) -> float:
+    """Score para earnings quality (FCF/NI). >1.2 = excelente, <0.5 = suspeito."""
+    if eq is None:
+        return 40
+    if eq < 0:
+        return 15
+    if eq > 1.5:
+        return 95
+    elif eq > 1.0:
+        return 80
+    elif eq > 0.7:
+        return 60
+    elif eq > 0.4:
+        return 40
     else:
-        scores["valuation"] = 0
-
-    de = row.get("debt_equity")
-    if de is not None and de >= 0:
-        scores["health"] = normalize_score(1 / (1 + de / 100), 0.3, 1.0) * 0.05
-    else:
-        scores["health"] = 2.5
-
-    return sum(scores.values())
+        return 20
 
 
-def score_madura(row: dict) -> float:
-    scores = {}
-    scores["roe"] = normalize_score(row.get("roe"), 0.08, 0.35) * 0.20
-    scores["roic"] = normalize_score(row.get("roic"), 0.06, 0.25) * 0.10
-    scores["fcf_margin"] = normalize_score(row.get("fcf_margin"), 0.05, 0.30) * 0.18
-    scores["revenue_growth"] = normalize_score(row.get("revenue_growth"), 0.03, 0.20) * 0.14
-    scores["fcf_yield"] = normalize_score(row.get("fcf_yield"), 0.02, 0.10) * 0.13
-    scores["momentum"] = _momentum_score(row) * 0.05
+def score_phase_percentile(data: list[dict], fase: str) -> list[dict]:
+    """Scoring por percentil para uma fase inteira."""
+    phase_data = [d for d in data if d.get("fase") == fase]
+    if not phase_data:
+        return data
 
-    de = row.get("debt_equity")
-    if de is not None and de >= 0:
-        scores["health"] = normalize_score(1 / (1 + de / 100), 0.4, 1.0) * 0.10
-    else:
-        scores["health"] = 5
+    weights = WEIGHTS.get(fase, {})
 
-    fwd_pe = row.get("forward_pe")
-    if fwd_pe and fwd_pe > 0:
-        scores["valuation"] = normalize_score(1 / fwd_pe, 1 / 30, 1 / 8) * 0.08
-    else:
-        scores["valuation"] = 0
-
-    pm = row.get("profit_margin")
-    if pm and pm > 0.05:
-        scores["consistency"] = 2.0
-    elif pm and pm > 0:
-        scores["consistency"] = 1.0
-    else:
-        scores["consistency"] = 0
-
-    return sum(scores.values())
-
-
-def compute_roic(ticker_obj: yf.Ticker, row: dict) -> Optional[float]:
-    """ROIC = NOPAT / Capital Investido médio.
-    NOPAT ≈ EBIT * (1 - taxa de imposto efetiva).
-    Capital investido ≈ Dívida total + Capital próprio - Caixa.
-    Best-effort: devolve None se faltarem dados essenciais."""
-    try:
-        fin = ticker_obj.financials
-        bs = ticker_obj.balance_sheet
-        if fin is None or fin.empty or bs is None or bs.empty:
-            return None
-
-        ebit = None
-        for key in ("EBIT", "Operating Income"):
-            if key in fin.index:
-                ebit = fin.loc[key].iloc[0]
-                break
-        if ebit is None:
-            return None
-
-        tax_rate = 0.21  # aproximação (tax rate corporativo EUA); refinável
-        pretax = None
-        tax_exp = None
-        for key in ("Pretax Income",):
-            if key in fin.index:
-                pretax = fin.loc[key].iloc[0]
-        for key in ("Tax Provision",):
-            if key in fin.index:
-                tax_exp = fin.loc[key].iloc[0]
-        if pretax and tax_exp is not None and pretax != 0:
-            implied_rate = tax_exp / pretax
-            if 0 <= implied_rate <= 0.5:
-                tax_rate = implied_rate
-
-        nopat = ebit * (1 - tax_rate)
-
-        total_debt = row.get("total_debt") or 0
-        total_cash = row.get("total_cash") or 0
-        equity = None
-        for key in ("Stockholders Equity", "Common Stock Equity"):
-            if key in bs.index:
-                equity = bs.loc[key].iloc[0]
-                break
-        if equity is None:
-            return None
-
-        invested_capital = total_debt + equity - total_cash
-        if invested_capital <= 0:
-            return None
-
-        return float(nopat / invested_capital)
-    except Exception:
-        return None
-
-
-def calculate_scores(data: list[dict]) -> list[dict]:
-    """Calcula fase e score para cada ticker (stage 1)."""
-    score_fns = {
-        "pre_lucro": score_pre_lucro,
-        "crescimento": score_crescimento,
-        "madura": score_madura,
+    distributions = {}
+    metric_keys = {
+        "revenue_growth": ("revenue_growth", True),
+        "rev_acceleration": ("rev_acceleration", True),
+        "rev_cagr_3y": ("revenue_cagr_3y", True),
+        "gross_margin": ("gross_margin", True),
+        "fcf_margin": ("fcf_margin", True),
+        "roe": ("roe", True),
+        "roic": ("roic", True),
+        "fcf_yield": ("fcf_yield", True),
+        "rule_of_40": ("rule_of_40", True),
+        "liquidity": ("current_ratio", True),
+        "health": ("current_ratio", True),
     }
 
-    for row in data:
-        fase = classify_phase(row)
-        row["fase"] = fase
-        row["roic"] = None  # calculado em stage 2 só para quem passa thresholds
-        row["score"] = round(score_fns[fase](row), 1)
+    for metric_name, (data_key, _) in metric_keys.items():
+        distributions[metric_name] = [d.get(data_key) for d in phase_data]
+
+    distributions["valuation_pe"] = [d.get("forward_pe") for d in phase_data]
+    distributions["valuation_ev"] = [d.get("ev_ebitda") for d in phase_data]
+
+    for row in phase_data:
+        component_scores = {}
+
+        for metric_name in ("revenue_growth", "rev_acceleration", "rev_cagr_3y",
+                            "gross_margin", "fcf_margin", "roe", "roic", "fcf_yield",
+                            "rule_of_40", "liquidity", "health"):
+            if metric_name not in weights:
+                continue
+            data_key = metric_keys.get(metric_name, (metric_name, True))[0]
+            val = row.get(data_key)
+            pct = _percentile_rank(distributions.get(metric_name, []), val, higher_is_better=True)
+            component_scores[metric_name] = pct * weights[metric_name]
+
+        if "valuation" in weights:
+            pe_score = _percentile_rank(distributions["valuation_pe"],
+                                         row.get("forward_pe"), higher_is_better=False)
+            ev_score = _percentile_rank(distributions["valuation_ev"],
+                                         row.get("ev_ebitda"), higher_is_better=False)
+            val_scores = [s for s in [pe_score, ev_score] if s != 25]
+            val_score = np.mean(val_scores) if val_scores else 50
+            component_scores["valuation"] = val_score * weights["valuation"]
+
+        if "momentum" in weights:
+            price = row.get("price")
+            low52 = row.get("fifty_two_week_low")
+            high52 = row.get("fifty_two_week_high")
+            if price and low52 and high52 and high52 > low52:
+                position = (price - low52) / (high52 - low52)
+                mom_score = max(0, 100 - abs(position - 0.5) * 200)
+            else:
+                mom_score = 50
+            component_scores["momentum"] = mom_score * weights["momentum"]
+
+        if "sbc_penalty" in weights:
+            sbc_s = _sbc_score(row.get("sbc_revenue_pct"))
+            component_scores["sbc_penalty"] = sbc_s * weights["sbc_penalty"]
+
+        if "earnings_quality" in weights:
+            eq_s = _earnings_quality_score(row.get("earnings_quality"))
+            component_scores["earnings_quality"] = eq_s * weights["earnings_quality"]
+
+        if "gross_margin_trend" in weights:
+            gm_trend = row.get("gross_margin_trend")
+            trend_adj = _trend_bonus(gm_trend)
+            component_scores["gross_margin_trend"] = max(0, 50 + trend_adj) * weights["gross_margin_trend"]
+
+        if "op_margin_trend" in weights:
+            op_trend = row.get("op_margin_trend")
+            trend_adj = _trend_bonus(op_trend)
+            component_scores["op_margin_trend"] = max(0, 50 + trend_adj) * weights["op_margin_trend"]
+
+        total_score = sum(component_scores.values())
+        row["score"] = round(min(100, max(0, total_score)), 1)
+
+        growth_keys = ["revenue_growth", "rev_acceleration", "rev_cagr_3y", "rule_of_40"]
+        quality_keys = ["earnings_quality", "sbc_penalty", "gross_margin", "gross_margin_trend", "roic"]
+        value_keys = ["valuation", "fcf_yield", "momentum"]
+
+        def _sub_score(keys):
+            applicable = [k for k in keys if k in weights and k in component_scores]
+            if not applicable:
+                return None
+            w_sum = sum(weights[k] for k in applicable)
+            if w_sum <= 0:
+                return None
+            # Média ponderada dos percentis (component_scores[k] já é pct*peso) → 0-100
+            return round(min(100, sum(component_scores[k] for k in applicable) / w_sum), 1)
+
+        row["growth_score"] = _sub_score(growth_keys)
+        row["quality_score"] = _sub_score(quality_keys)
+        row["value_score"] = _sub_score(value_keys)
 
     return data
 
 
-# ---------------------------------------------------------------------------
-# 5. Filtragem por thresholds (stage 1 → stage 2)
-# ---------------------------------------------------------------------------
+def calculate_scores(data: list[dict]) -> list[dict]:
+    """Classifica fases e calcula scores por percentil."""
+    for row in data:
+        row["fase"] = classify_phase(row)
+
+    for fase in ("pre_lucro", "crescimento", "madura"):
+        data = score_phase_percentile(data, fase)
+
+    return data
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# 6. FILTRAGEM FINAL (stage 1+2 → candidatos a stage 3)
+# ═══════════════════════════════════════════════════════════════════════
 
 def apply_thresholds(data: list[dict]) -> list[dict]:
     passed = []
-
     for row in data:
         fase = row["fase"]
         th = THRESHOLDS[fase]
 
-        if row["score"] < th["min_score"]:
+        if row.get("score", 0) < th["min_score"]:
             continue
 
         rg = row.get("revenue_growth")
@@ -589,9 +914,9 @@ def apply_thresholds(data: list[dict]) -> list[dict]:
     return passed
 
 
-# ---------------------------------------------------------------------------
-# 6. Stage 2/3 — sinais de oportunidade (só para quem passou thresholds)
-# ---------------------------------------------------------------------------
+# ═══════════════════════════════════════════════════════════════════════
+# 7. STAGE 3 — SINAIS DE OPORTUNIDADE (só para quem passou os thresholds)
+# ═══════════════════════════════════════════════════════════════════════
 
 def _historical_ps_series(ticker_obj: yf.Ticker, current_revenue: Optional[float]) -> Optional[list[float]]:
     """Aproxima o P/S histórico trimestral: market cap em cada fim de
@@ -620,7 +945,7 @@ def _historical_ps_series(ticker_obj: yf.Ticker, current_revenue: Optional[float
             return None
 
         ps_values = []
-        quarters = rev_row.index[:8]  # até 8 trimestres (2 anos)
+        quarters = rev_row.index[:8]
         for i, qdate in enumerate(quarters):
             window = rev_row.iloc[i:i + 4]
             if len(window) < 4:
@@ -719,14 +1044,13 @@ def _owner_fcf_yield(ticker_obj: yf.Ticker, row: dict) -> Optional[float]:
 
 
 def compute_deep_signals(row: dict) -> dict:
-    """Stage 2/3: só corre para quem já passou os thresholds — busca dados
+    """Stage 3: só corre para quem já passou os thresholds — busca dados
     adicionais (histórico de preço/receita, ações em circulação, cashflow)
-    e calcula os sinais de oportunidade."""
+    e calcula os sinais de oportunidade. (O ROIC já vem calculado do
+    stage 2 — não é recalculado aqui.)"""
     ticker = row["ticker"]
     try:
         t = yf.Ticker(ticker)
-
-        row["roic"] = compute_roic(t, row)
 
         price = row.get("price")
         high52 = row.get("fifty_two_week_high")
@@ -754,7 +1078,7 @@ def compute_deep_signals(row: dict) -> dict:
 
 def generate_sinais_e_flags(row: dict) -> dict:
     """Gera a lista de sinais de oportunidade e red flags a partir dos
-    dados stage 1+2/3. candidato = tem ≥1 sinal e 0 red flags."""
+    dados stage 1+2+3. candidato = tem ≥1 sinal e 0 red flags."""
     sinais = []
     flags = []
     fase = row["fase"]
@@ -825,9 +1149,9 @@ def generate_sinais_e_flags(row: dict) -> dict:
     return row
 
 
-# ---------------------------------------------------------------------------
-# 7. Explicação em linguagem simples (só para candidatos finais, via Anthropic)
-# ---------------------------------------------------------------------------
+# ═══════════════════════════════════════════════════════════════════════
+# 8. EXPLICAÇÃO EM LINGUAGEM SIMPLES (só para candidatos, via Anthropic)
+# ═══════════════════════════════════════════════════════════════════════
 
 def gerar_explicacao(row: dict) -> Optional[str]:
     if not ANTHROPIC_API_KEY:
@@ -869,9 +1193,9 @@ def gerar_explicacao(row: dict) -> Optional[str]:
         return None
 
 
-# ---------------------------------------------------------------------------
-# 8. Notificação por email (Resend) — só quando há candidatos novos
-# ---------------------------------------------------------------------------
+# ═══════════════════════════════════════════════════════════════════════
+# 9. NOTIFICAÇÃO POR EMAIL (Resend) — só quando há candidatos novos
+# ═══════════════════════════════════════════════════════════════════════
 
 def enviar_email_candidatos(novos_candidatos: list[dict], scan_date: date):
     if not RESEND_API_KEY:
@@ -940,9 +1264,21 @@ def enviar_email_candidatos(novos_candidatos: list[dict], scan_date: date):
         log.error(f"Erro ao enviar email de candidatos: {e}")
 
 
-# ---------------------------------------------------------------------------
-# 9. Gravação no Supabase
-# ---------------------------------------------------------------------------
+# ═══════════════════════════════════════════════════════════════════════
+# 10. SUPABASE
+# ═══════════════════════════════════════════════════════════════════════
+
+def _r_pct(val: Optional[float]) -> Optional[float]:
+    if val is None:
+        return None
+    return round(val * 100, 2)
+
+
+def _r_val(val: Optional[float]) -> Optional[float]:
+    if val is None:
+        return None
+    return round(val, 2)
+
 
 def save_to_supabase(results: list[dict], scan_date: date):
     if not SUPABASE_URL or not SUPABASE_KEY:
@@ -957,7 +1293,6 @@ def save_to_supabase(results: list[dict], scan_date: date):
         "Content-Type": "application/json",
         "Prefer": "resolution=merge-duplicates",
     }
-
     url = f"{SUPABASE_URL}/rest/v1/screener_results"
 
     rows = []
@@ -971,24 +1306,34 @@ def save_to_supabase(results: list[dict], scan_date: date):
             "country": r.get("country", ""),
             "market_cap": r.get("market_cap"),
             "fase": r["fase"],
-            "score": r["score"],
-            "revenue_growth": _round_pct(r.get("revenue_growth")),
-            "gross_margin": _round_pct(r.get("gross_margin")),
-            "operating_margin": _round_pct(r.get("operating_margin")),
-            "fcf_margin": _round_pct(r.get("fcf_margin")),
-            "roic": _round_pct(r.get("roic")),
-            "roe": _round_pct(r.get("roe")),
-            "debt_equity": _round_val(r.get("debt_equity")),
-            "forward_pe": _round_val(r.get("forward_pe")),
-            "ev_ebitda": _round_val(r.get("ev_ebitda")),
-            "ps_ratio": _round_val(r.get("ps_ratio")),
-            "fcf_yield": _round_pct(r.get("fcf_yield")),
-            "current_ratio": _round_val(r.get("current_ratio")),
-            "drawdown_52w": _round_pct(r.get("drawdown_52w")),
-            "ps_vs_hist": _round_pct(r.get("ps_vs_hist")),
-            "implied_growth": _round_pct(r.get("implied_growth")),
-            "owner_fcf_yield": _round_pct(r.get("owner_fcf_yield")),
-            "diluicao_anual": _round_pct(r.get("diluicao_anual")),
+            "score": r.get("score"),
+            "growth_score": _r_val(r.get("growth_score")),
+            "quality_score": _r_val(r.get("quality_score")),
+            "value_score": _r_val(r.get("value_score")),
+            "revenue_growth": _r_pct(r.get("revenue_growth")),
+            "revenue_cagr_3y": _r_pct(r.get("revenue_cagr_3y")),
+            "rev_acceleration": _r_pct(r.get("rev_acceleration")),
+            "gross_margin": _r_pct(r.get("gross_margin")),
+            "gross_margin_trend": r.get("gross_margin_trend"),
+            "operating_margin": _r_pct(r.get("operating_margin")),
+            "fcf_margin": _r_pct(r.get("fcf_margin")),
+            "fcf_margin_trend": r.get("fcf_margin_trend"),
+            "roic": _r_pct(r.get("roic")),
+            "roe": _r_pct(r.get("roe")),
+            "sbc_revenue_pct": _r_pct(r.get("sbc_revenue_pct")),
+            "rule_of_40": _r_val(r.get("rule_of_40")),
+            "earnings_quality": _r_val(r.get("earnings_quality")),
+            "debt_equity": _r_val(r.get("debt_equity")),
+            "forward_pe": _r_val(r.get("forward_pe")),
+            "ev_ebitda": _r_val(r.get("ev_ebitda")),
+            "ps_ratio": _r_val(r.get("ps_ratio")),
+            "fcf_yield": _r_pct(r.get("fcf_yield")),
+            "current_ratio": _r_val(r.get("current_ratio")),
+            "drawdown_52w": _r_pct(r.get("drawdown_52w")),
+            "ps_vs_hist": _r_pct(r.get("ps_vs_hist")),
+            "implied_growth": _r_pct(r.get("implied_growth")),
+            "owner_fcf_yield": _r_pct(r.get("owner_fcf_yield")),
+            "diluicao_anual": _r_pct(r.get("diluicao_anual")),
             "sinais": r.get("sinais", []),
             "red_flags": r.get("red_flags", []),
             "n_sinais": r.get("n_sinais", 0),
@@ -1016,57 +1361,40 @@ def save_to_supabase(results: list[dict], scan_date: date):
     return True
 
 
-def _round_pct(val: Optional[float]) -> Optional[float]:
-    if val is None:
-        return None
-    return round(val * 100, 2)
-
-
-def _round_val(val: Optional[float]) -> Optional[float]:
-    if val is None:
-        return None
-    return round(val, 2)
-
-
-# ---------------------------------------------------------------------------
-# 10. Exportação CSV (dry-run)
-# ---------------------------------------------------------------------------
+# ═══════════════════════════════════════════════════════════════════════
+# 11. CSV & RESUMO
+# ═══════════════════════════════════════════════════════════════════════
 
 def export_csv(results: list[dict], filename: str = "screener_results.csv"):
     if not results:
         log.warning("Sem resultados para exportar")
-        return
-
+        return None
     df = pd.DataFrame(results)
-
     cols_order = [
-        "ticker", "nome", "fase", "score", "candidato", "n_sinais", "sector",
-        "industry", "country", "market_cap", "revenue_growth", "gross_margin",
-        "operating_margin", "fcf_margin", "roic", "roe", "forward_pe",
-        "ev_ebitda", "ps_ratio", "fcf_yield", "debt_equity", "current_ratio",
-        "drawdown_52w", "ps_vs_hist", "implied_growth", "owner_fcf_yield",
-        "diluicao_anual", "explicacao",
+        "ticker", "nome", "fase", "score", "growth_score", "quality_score",
+        "value_score", "candidato", "n_sinais", "sector", "industry", "country",
+        "market_cap", "revenue_growth", "revenue_cagr_3y", "rev_acceleration",
+        "gross_margin", "gross_margin_trend", "fcf_margin", "fcf_margin_trend",
+        "roic", "roe", "sbc_revenue_pct", "rule_of_40", "earnings_quality",
+        "forward_pe", "ev_ebitda", "ps_ratio", "fcf_yield", "debt_equity",
+        "current_ratio", "drawdown_52w", "ps_vs_hist", "implied_growth",
+        "owner_fcf_yield", "diluicao_anual", "explicacao",
     ]
     cols = [c for c in cols_order if c in df.columns]
     df = df[cols].sort_values("score", ascending=False)
 
-    pct_cols = ["revenue_growth", "gross_margin", "operating_margin",
-                "fcf_margin", "roic", "roe", "fcf_yield", "drawdown_52w",
-                "ps_vs_hist", "implied_growth", "owner_fcf_yield", "diluicao_anual"]
+    pct_cols = ["revenue_growth", "revenue_cagr_3y", "rev_acceleration",
+                "gross_margin", "fcf_margin", "roic", "roe", "fcf_yield",
+                "sbc_revenue_pct", "drawdown_52w", "ps_vs_hist",
+                "implied_growth", "owner_fcf_yield", "diluicao_anual"]
     for col in pct_cols:
         if col in df.columns:
-            df[col] = df[col].apply(
-                lambda x: f"{x*100:.1f}%" if pd.notna(x) else ""
-            )
+            df[col] = df[col].apply(lambda x: f"{x*100:.1f}%" if pd.notna(x) else "")
 
     df.to_csv(filename, index=False)
     log.info(f"Exportado para {filename} ({len(df)} linhas)")
     return filename
 
-
-# ---------------------------------------------------------------------------
-# 11. Resumo
-# ---------------------------------------------------------------------------
 
 def print_summary(results: list[dict]):
     if not results:
@@ -1075,48 +1403,58 @@ def print_summary(results: list[dict]):
 
     df = pd.DataFrame(results)
 
-    print("\n" + "=" * 70)
-    print(f"  SCREENER STEVESTOR — {date.today().isoformat()}")
-    print(f"  {len(results)} tickers encontrados · {df['candidato'].sum() if 'candidato' in df else 0} candidatos")
-    print("=" * 70)
+    n_candidatos = int(df["candidato"].sum()) if "candidato" in df else 0
+    print("\n" + "═" * 78)
+    print(f"  SCREENER STEVESTOR v3 — {date.today().isoformat()}")
+    print(f"  {len(results)} tickers encontrados · {n_candidatos} candidatos")
+    print("═" * 78)
 
     for fase in ["pre_lucro", "crescimento", "madura"]:
         subset = df[df["fase"] == fase].sort_values("score", ascending=False)
         if subset.empty:
             continue
 
-        fase_label = {"pre_lucro": "PRÉ-LUCRO", "crescimento": "CRESCIMENTO", "madura": "MADURA"}[fase]
+        fase_label = {
+            "pre_lucro": "PRÉ-LUCRO",
+            "crescimento": "CRESCIMENTO",
+            "madura": "MADURA",
+        }[fase]
 
-        print(f"\n{'─' * 70}")
+        print(f"\n{'─' * 78}")
         print(f"  {fase_label} ({len(subset)} tickers)")
-        print(f"{'─' * 70}")
+        print(f"  {'':>2s}{'Ticker':>8s}  {'Score':>5s}  {'Growth':>6s}  {'Quality':>7s}  "
+              f"{'RevGr':>5s}  {'GM':>5s}  Nome")
+        print(f"{'─' * 78}")
 
-        top = subset.head(15)
+        top = subset.head(20)
         for _, row in top.iterrows():
-            rg = f"{row['revenue_growth']*100:.0f}%" if pd.notna(row.get("revenue_growth")) else "n/a"
-            gm = f"{row['gross_margin']*100:.0f}%" if pd.notna(row.get("gross_margin")) else "n/a"
-            score = f"{row['score']:.0f}"
+            rg = f"{row['revenue_growth']*100:.0f}%" if pd.notna(row.get("revenue_growth")) else " n/a"
+            gm = f"{row['gross_margin']*100:.0f}%" if pd.notna(row.get("gross_margin")) else " n/a"
+            gs = f"{row['growth_score']:.0f}" if pd.notna(row.get("growth_score")) else " n/a"
+            qs = f"{row['quality_score']:.0f}" if pd.notna(row.get("quality_score")) else " n/a"
             cand = "⭐" if row.get("candidato") else "  "
+
             print(
-                f"  {cand} {row['ticker']:>8s}  Score: {score:>3s}  "
-                f"Rev Growth: {rg:>5s}  Gross Margin: {gm:>5s}  "
-                f"| {row.get('nome', '')[:30]}"
+                f"  {cand}{row['ticker']:>8s}  {row['score']:5.1f}  {gs:>6s}  {qs:>7s}  "
+                f"{rg:>5s}  {gm:>5s}  {row.get('nome', '')[:28]}"
             )
 
-    print(f"\n{'=' * 70}")
+    print(f"\n{'═' * 78}")
 
 
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
+# ═══════════════════════════════════════════════════════════════════════
+# MAIN
+# ═══════════════════════════════════════════════════════════════════════
 
 def main():
-    parser = argparse.ArgumentParser(description="SteVestor Screener v2")
+    parser = argparse.ArgumentParser(description="SteVestor Screener v3")
     parser.add_argument("--universo", choices=["all", "us", "europa"], default="all")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--tickers", type=str, default="")
     parser.add_argument("--min-score", type=float, default=None)
     parser.add_argument("--workers", type=int, default=MAX_WORKERS)
+    parser.add_argument("--skip-deep", action="store_true",
+                        help="Salta stage 2 (deep analysis) — mais rápido, scoring menos rico")
     parser.add_argument("--no-explicacao", action="store_true", help="Salta a chamada à Anthropic API")
     parser.add_argument("--no-email", action="store_true", help="Não envia email de notificação")
     args = parser.parse_args()
@@ -1124,6 +1462,7 @@ def main():
     workers = args.workers
     start_time = time.time()
 
+    # ── 1. Universo ──
     if args.tickers:
         tickers = [t.strip().upper() for t in args.tickers.split(",")]
         log.info(f"Modo teste: {len(tickers)} tickers")
@@ -1134,23 +1473,37 @@ def main():
         log.error("Nenhum ticker no universo. A abortar.")
         sys.exit(1)
 
-    data = fetch_all_data(tickers, workers=workers)
+    # ── 2. Stage 1 — Quick scan ──
+    data = fetch_all_stage1(tickers, workers=workers)
     if not data:
         log.error("Nenhum dado válido. A abortar.")
         sys.exit(1)
 
+    # ── 3. Classificar fases (pré-scoring) ──
+    for row in data:
+        row["fase"] = classify_phase(row)
+
+    # ── 4. Stage 2 — Deep analysis (financial statements + ROIC) ──
+    if not args.skip_deep:
+        data = fetch_all_stage2(data, workers=workers)
+    else:
+        log.info("[STAGE 2] Saltado (--skip-deep)")
+
+    # ── 5. Scoring por percentil ──
     data = calculate_scores(data)
 
+    # ── 6. Override score mínimo ──
     if args.min_score is not None:
         for fase in THRESHOLDS:
             THRESHOLDS[fase]["min_score"] = args.min_score
 
+    # ── 7. Filtrar (stage 1+2 → candidatos a stage 3) ──
     results = apply_thresholds(data)
 
-    log.info(f"[Stage 2/3] A calcular sinais de oportunidade para {len(results)} tickers...")
+    # ── 8. Stage 3 — sinais de oportunidade ──
+    log.info(f"[STAGE 3] A calcular sinais de oportunidade para {len(results)} tickers...")
     with ThreadPoolExecutor(max_workers=min(workers, 6)) as executor:
         results = list(executor.map(compute_deep_signals, results))
-
     results = [generate_sinais_e_flags(r) for r in results]
 
     candidatos = [r for r in results if r.get("candidato")]
@@ -1160,8 +1513,9 @@ def main():
             r["explicacao"] = gerar_explicacao(r)
             time.sleep(0.5)
 
-    results.sort(key=lambda x: x["score"], reverse=True)
+    results.sort(key=lambda x: x.get("score", 0), reverse=True)
 
+    # ── 9. Output ──
     print_summary(results)
 
     today = date.today()
