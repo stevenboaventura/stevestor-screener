@@ -357,13 +357,40 @@ def build_universe(scope: str = "all") -> list[str]:
 # 2. STAGE 1 — QUICK SCAN  (.info only)
 # ═══════════════════════════════════════════════════════════════════════
 
-def fetch_ticker_info(ticker: str) -> Optional[dict]:
-    """Busca dados básicos via yfinance .info (stage 1)."""
-    try:
-        time.sleep(REQUEST_DELAY)
-        t = yf.Ticker(ticker)
-        info = t.info
+def _is_crumb_error(exc: Exception) -> bool:
+    """Deteta o erro "Invalid Crumb" (401) do yfinance — a sessão/crumb
+    partilhada entre threads fica inválida e passa a falhar para TODOS os
+    pedidos seguintes até ser renovada. Com universos grandes (Russell 2000
+    incluído, 2000+ tickers) isto acontece a meio do Stage 1 e, sem retry,
+    derruba silenciosamente todos os tickers restantes."""
+    msg = str(exc)
+    return "Invalid Crumb" in msg or "401" in msg and "Unauthorized" in msg
 
+
+def fetch_ticker_info(ticker: str) -> Optional[dict]:
+    """Busca dados básicos via yfinance .info (stage 1). Faz retry com
+    backoff se detetar o erro de crumb inválido, dando tempo à sessão
+    partilhada do yfinance para se renovar sozinha."""
+    last_exc = None
+    for attempt in range(3):
+        try:
+            time.sleep(REQUEST_DELAY)
+            t = yf.Ticker(ticker)
+            info = t.info
+            return _parse_ticker_info(ticker, info)
+        except Exception as e:
+            last_exc = e
+            if _is_crumb_error(e) and attempt < 2:
+                time.sleep(3 + attempt * 5)
+                continue
+            log.debug(f"Erro ao buscar {ticker}: {e}")
+            return None
+    log.debug(f"Erro ao buscar {ticker} (após retries): {last_exc}")
+    return None
+
+
+def _parse_ticker_info(ticker: str, info: Optional[dict]) -> Optional[dict]:
+    try:
         if not info or info.get("quoteType") in ("ETF", "MUTUALFUND", "INDEX"):
             return None
 
@@ -1217,26 +1244,31 @@ def gerar_explicacao(row: dict) -> Optional[str]:
             "ticker pode valer a pena estudar. Não dês conselho de compra. "
             "Responde só com a frase, sem aspas."
         )
-        resp = req.post(
-            "https://api.anthropic.com/v1/messages",
-            headers={
-                "x-api-key": ANTHROPIC_API_KEY,
-                "anthropic-version": "2023-06-01",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": ANTHROPIC_MODEL,
-                "max_tokens": 150,
-                "messages": [{"role": "user", "content": prompt}],
-            },
-            timeout=20,
-        )
-        if resp.status_code != 200:
+        for attempt in range(3):
+            resp = req.post(
+                "https://api.anthropic.com/v1/messages",
+                headers={
+                    "x-api-key": ANTHROPIC_API_KEY,
+                    "anthropic-version": "2023-06-01",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": ANTHROPIC_MODEL,
+                    "max_tokens": 150,
+                    "messages": [{"role": "user", "content": prompt}],
+                },
+                timeout=20,
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                texto = "".join(b.get("text", "") for b in data.get("content", []))
+                return texto.strip() or None
+            if resp.status_code in (503, 529, 429) and attempt < 2:
+                # Sobrecarga/rate-limit transitório — espera e tenta de novo.
+                time.sleep(2 + attempt * 3)
+                continue
             log.warning(f"Anthropic API erro {resp.status_code} para {row['ticker']}")
             return None
-        data = resp.json()
-        texto = "".join(b.get("text", "") for b in data.get("content", []))
-        return texto.strip() or None
     except Exception as e:
         log.debug(f"Erro a gerar explicação para {row['ticker']}: {e}")
         return None
@@ -1549,6 +1581,17 @@ def main():
     if not tickers:
         log.error("Nenhum ticker no universo. A abortar.")
         sys.exit(1)
+
+    # Com universos muito grandes (ex: Russell 2000 incluído, 2000+ tickers),
+    # demasiada concorrência contra a Yahoo Finance tende a invalidar a
+    # sessão/crumb partilhada do yfinance a meio do Stage 1, derrubando todos
+    # os pedidos seguintes. Reduzimos threads nesse caso para dar margem.
+    if len(tickers) > 1200 and workers > 5:
+        log.info(
+            f"Universo grande ({len(tickers)} tickers) — a reduzir threads "
+            f"de {workers} para 5 para evitar invalidar o crumb da Yahoo"
+        )
+        workers = 5
 
     # ── 2. Stage 1 — Quick scan ──
     data = fetch_all_stage1(tickers, workers=workers)
