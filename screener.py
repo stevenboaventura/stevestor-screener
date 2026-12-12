@@ -160,10 +160,32 @@ DCF_CRESCIMENTO_TERMINAL = 0.025
 # 1. UNIVERSO DE TICKERS
 # ═══════════════════════════════════════════════════════════════════════
 
+def _fetch_wikipedia_tables(url: str) -> list:
+    """Busca uma página da Wikipedia com um User-Agent de browser real
+    (o default do pandas/urllib é bloqueado com 403 em IPs de datacenter,
+    como o do Railway) e devolve as tabelas HTML encontradas."""
+    import requests as req
+    from io import StringIO
+
+    resp = req.get(
+        url,
+        timeout=20,
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/120.0.0.0 Safari/537.36"
+            )
+        },
+    )
+    resp.raise_for_status()
+    return pd.read_html(StringIO(resp.text))
+
+
 def get_sp500_tickers() -> list[str]:
     """S&P 500 via Wikipedia."""
     try:
-        tables = pd.read_html("https://en.wikipedia.org/wiki/List_of_S%26P_500_companies")
+        tables = _fetch_wikipedia_tables("https://en.wikipedia.org/wiki/List_of_S%26P_500_companies")
         tickers = tables[0]["Symbol"].str.replace(".", "-", regex=False).tolist()
         log.info(f"S&P 500: {len(tickers)} tickers")
         return tickers
@@ -175,7 +197,7 @@ def get_sp500_tickers() -> list[str]:
 def get_nasdaq100_tickers() -> list[str]:
     """NASDAQ 100 via Wikipedia."""
     try:
-        tables = pd.read_html("https://en.wikipedia.org/wiki/Nasdaq-100")
+        tables = _fetch_wikipedia_tables("https://en.wikipedia.org/wiki/Nasdaq-100")
         for t in tables:
             if "Ticker" in t.columns:
                 tickers = t["Ticker"].str.replace(".", "-", regex=False).tolist()
