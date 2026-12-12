@@ -486,6 +486,93 @@ def fetch_all_stage1(tickers: list[str], workers: int = MAX_WORKERS) -> list[dic
     return results
 
 
+# Tamanho de lote seguro por processo. Em testes, 10 threads sustentaram
+# ~1500-1800 pedidos à Yahoo antes do crumb partilhado do yfinance ficar
+# inválido (e, uma vez inválido, fica inválido para o resto do PROCESSO —
+# um novo yf.Ticker() não basta). Mantemo-nos bem abaixo disso por lote.
+STAGE1_CHUNK_SIZE = 700
+
+
+def fetch_all_stage1_chunked(
+    tickers: list[str], workers: int = MAX_WORKERS, chunk_size: int = STAGE1_CHUNK_SIZE
+) -> list[dict]:
+    """Stage 1 processado em sub-processos (um por lote de tickers).
+
+    Cada sub-processo arranca com uma sessão/crumb da Yahoo totalmente nova,
+    por isso o limite que invalida o crumb a meio de um processo longo
+    (ver fetch_ticker_info/_is_crumb_error) nunca é atingido: cada lote fica
+    sempre bem abaixo do limite observado. Isto evita que universos grandes
+    (S&P500+Nasdaq100+Russell2000+Europa) percam, de forma enviesada
+    (alfabeticamente, por causa da ordenação em build_universe), a segunda
+    metade do universo."""
+    import subprocess
+    import tempfile
+
+    total = len(tickers)
+    if total <= chunk_size:
+        return fetch_all_stage1(tickers, workers=workers)
+
+    chunks = [tickers[i : i + chunk_size] for i in range(0, total, chunk_size)]
+    log.info(
+        f"[STAGE 1] Universo grande ({total} tickers) — a processar em "
+        f"{len(chunks)} lotes de até {chunk_size}, cada um num processo novo"
+    )
+
+    results: list[dict] = []
+    script_path = os.path.abspath(__file__)
+
+    for i, chunk in enumerate(chunks, start=1):
+        with tempfile.TemporaryDirectory() as tmp:
+            in_path = os.path.join(tmp, "in.json")
+            out_path = os.path.join(tmp, "out.json")
+            with open(in_path, "w") as f:
+                json.dump(chunk, f)
+
+            log.info(f"[STAGE 1] Lote {i}/{len(chunks)}: {len(chunk)} tickers...")
+            try:
+                # Sem capture_output: o sub-processo herda stdout/stderr do
+                # pai, por isso os seus logs (progresso, erros) aparecem em
+                # tempo real misturados com os do processo principal.
+                proc = subprocess.run(
+                    [
+                        sys.executable, script_path,
+                        "--stage1-worker-in", in_path,
+                        "--stage1-worker-out", out_path,
+                        "--workers", str(workers),
+                    ],
+                    timeout=600,
+                )
+                if proc.returncode != 0:
+                    log.warning(
+                        f"[STAGE 1] Lote {i}/{len(chunks)} falhou (exit {proc.returncode})"
+                    )
+                    continue
+                with open(out_path) as f:
+                    chunk_results = json.load(f)
+                results.extend(chunk_results)
+                log.info(
+                    f"[STAGE 1] Lote {i}/{len(chunks)} completo: "
+                    f"{len(chunk_results)}/{len(chunk)} válidos"
+                )
+            except subprocess.TimeoutExpired:
+                log.warning(f"[STAGE 1] Lote {i}/{len(chunks)} excedeu o tempo limite — a saltar")
+            except Exception as e:
+                log.warning(f"[STAGE 1] Lote {i}/{len(chunks)} erro: {e}")
+
+    log.info(f"[STAGE 1] Completo (todos os lotes): {len(results)} válidos de {total}")
+    return results
+
+
+def _run_stage1_worker(in_path: str, out_path: str, workers: int):
+    """Modo interno: processa um único lote de tickers e grava o resultado
+    em JSON. Invocado como sub-processo por fetch_all_stage1_chunked."""
+    with open(in_path) as f:
+        chunk = json.load(f)
+    results = fetch_all_stage1(chunk, workers=workers)
+    with open(out_path, "w") as f:
+        json.dump(results, f)
+
+
 # ═══════════════════════════════════════════════════════════════════════
 # 3. STAGE 2 — DEEP ANALYSIS  (financial statements)
 # ═══════════════════════════════════════════════════════════════════════
@@ -1566,7 +1653,16 @@ def main():
                         help="Salta stage 2 (deep analysis) — mais rápido, scoring menos rico")
     parser.add_argument("--no-explicacao", action="store_true", help="Salta a chamada à Anthropic API")
     parser.add_argument("--no-email", action="store_true", help="Não envia email de notificação")
+    # Modo interno, usado por fetch_all_stage1_chunked para correr o Stage 1
+    # de um lote de tickers num sub-processo com sessão Yahoo nova. Não é
+    # para uso manual.
+    parser.add_argument("--stage1-worker-in", type=str, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--stage1-worker-out", type=str, default=None, help=argparse.SUPPRESS)
     args = parser.parse_args()
+
+    if args.stage1_worker_in and args.stage1_worker_out:
+        _run_stage1_worker(args.stage1_worker_in, args.stage1_worker_out, args.workers)
+        return
 
     workers = args.workers
     start_time = time.time()
@@ -1582,19 +1678,13 @@ def main():
         log.error("Nenhum ticker no universo. A abortar.")
         sys.exit(1)
 
-    # Com universos muito grandes (ex: Russell 2000 incluído, 2000+ tickers),
-    # demasiada concorrência contra a Yahoo Finance tende a invalidar a
-    # sessão/crumb partilhada do yfinance a meio do Stage 1, derrubando todos
-    # os pedidos seguintes. Reduzimos threads nesse caso para dar margem.
-    if len(tickers) > 1200 and workers > 5:
-        log.info(
-            f"Universo grande ({len(tickers)} tickers) — a reduzir threads "
-            f"de {workers} para 5 para evitar invalidar o crumb da Yahoo"
-        )
-        workers = 5
-
     # ── 2. Stage 1 — Quick scan ──
-    data = fetch_all_stage1(tickers, workers=workers)
+    # Universos grandes (Russell 2000 incluído, 2000+ tickers) são
+    # processados em lotes, cada um num sub-processo com sessão Yahoo nova
+    # (ver fetch_all_stage1_chunked) — evita o crumb partilhado invalidar-se
+    # a meio e derrubar silenciosamente, de forma enviesada alfabeticamente,
+    # a segunda metade do universo.
+    data = fetch_all_stage1_chunked(tickers, workers=workers)
     if not data:
         log.error("Nenhum dado válido. A abortar.")
         sys.exit(1)
