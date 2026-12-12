@@ -195,11 +195,15 @@ def get_sp500_tickers() -> list[str]:
 
 
 def get_nasdaq100_tickers() -> list[str]:
-    """NASDAQ 100 via Wikipedia. O nome da coluna do ticker já mudou no
-    passado ("Ticker" vs "Ticker symbol" vs "Symbol"), por isso aceitamos
-    qualquer coluna cujo nome contenha "ticker" ou "symbol"."""
+    """NASDAQ 100 via Wikipedia. A partir de 2026 a Wikipedia moveu a tabela
+    de componentes da página "Nasdaq-100" para uma página dedicada,
+    "List of NASDAQ-100 companies" — por isso usamos essa página diretamente.
+    Mantemos também deteção flexível da coluna do ticker (aceita "Ticker"
+    ou "Symbol") como proteção contra futuras mudanças de nome de coluna."""
     try:
-        tables = _fetch_wikipedia_tables("https://en.wikipedia.org/wiki/Nasdaq-100")
+        tables = _fetch_wikipedia_tables(
+            "https://en.wikipedia.org/wiki/List_of_NASDAQ-100_companies"
+        )
         candidates = []
         for t in tables:
             for col in t.columns:
