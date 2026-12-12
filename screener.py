@@ -1271,13 +1271,38 @@ def enviar_email_candidatos(novos_candidatos: list[dict], scan_date: date):
 def _r_pct(val: Optional[float]) -> Optional[float]:
     if val is None:
         return None
-    return round(val * 100, 2)
+    try:
+        v = round(val * 100, 2)
+    except (TypeError, ValueError):
+        return None
+    if v != v or v in (float("inf"), float("-inf")):  # NaN/Infinity check
+        return None
+    return v
 
 
 def _r_val(val: Optional[float]) -> Optional[float]:
     if val is None:
         return None
-    return round(val, 2)
+    try:
+        v = round(val, 2)
+    except (TypeError, ValueError):
+        return None
+    if v != v or v in (float("inf"), float("-inf")):  # NaN/Infinity check
+        return None
+    return v
+
+
+def _clean_json_floats(obj):
+    """Substitui recursivamente NaN/Infinity por None para garantir JSON válido."""
+    if isinstance(obj, float):
+        if obj != obj or obj in (float("inf"), float("-inf")):
+            return None
+        return obj
+    if isinstance(obj, dict):
+        return {k: _clean_json_floats(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_clean_json_floats(v) for v in obj]
+    return obj
 
 
 def save_to_supabase(results: list[dict], scan_date: date):
@@ -1350,7 +1375,7 @@ def save_to_supabase(results: list[dict], scan_date: date):
     batch_size = 50
     total_inserted = 0
     for i in range(0, len(rows), batch_size):
-        batch = rows[i : i + batch_size]
+        batch = [_clean_json_floats(row) for row in rows[i : i + batch_size]]
         try:
             resp = req.post(url, headers=headers, json=batch, timeout=30)
             if resp.status_code in (200, 201):
