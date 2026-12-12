@@ -195,13 +195,25 @@ def get_sp500_tickers() -> list[str]:
 
 
 def get_nasdaq100_tickers() -> list[str]:
-    """NASDAQ 100 via Wikipedia."""
+    """NASDAQ 100 via Wikipedia. O nome da coluna do ticker já mudou no
+    passado ("Ticker" vs "Ticker symbol" vs "Symbol"), por isso aceitamos
+    qualquer coluna cujo nome contenha "ticker" ou "symbol"."""
     try:
         tables = _fetch_wikipedia_tables("https://en.wikipedia.org/wiki/Nasdaq-100")
+        candidates = []
         for t in tables:
-            if "Ticker" in t.columns:
-                tickers = t["Ticker"].str.replace(".", "-", regex=False).tolist()
-                log.info(f"NASDAQ 100: {len(tickers)} tickers")
+            for col in t.columns:
+                col_norm = str(col).strip().lower()
+                if "ticker" in col_norm or "symbol" in col_norm:
+                    candidates.append((t, col))
+        # Preferimos a tabela com mais linhas próxima de ~100-105 (o índice
+        # tem tipicamente 101-102 constituintes).
+        candidates.sort(key=lambda tc: abs(len(tc[0]) - 101))
+        for t, col in candidates:
+            tickers = t[col].astype(str).str.strip().str.replace(".", "-", regex=False).tolist()
+            tickers = [tk for tk in tickers if tk and tk.lower() != "nan"]
+            if 50 <= len(tickers) <= 150:
+                log.info(f"NASDAQ 100: {len(tickers)} tickers (coluna '{col}')")
                 return tickers
         log.warning("Tabela NASDAQ 100 não encontrada")
         return []
