@@ -229,17 +229,28 @@ def get_nasdaq100_tickers() -> list[str]:
 def get_russell2000_tickers() -> list[str]:
     """Russell 2000 via holdings públicos do ETF IWM (iShares) — mais
     fiável que a tabela da Wikipedia, que costuma estar incompleta ou em
-    falta. Fallback: lista vazia (o universo US já cobre S&P500+Nasdaq100)."""
+    falta. O endpoint antigo (.ajax?fileType=csv...) ficou desatualizado;
+    o site passou a expor um link direto e estável "latest-holdings.csv".
+    Fallback: lista vazia (o universo US já cobre S&P500+Nasdaq100)."""
     try:
         import requests as req
         url = (
             "https://www.ishares.com/us/products/239710/"
-            "ishares-russell-2000-etf/1467271812596.ajax"
-            "?fileType=csv&fileName=IWM_holdings&dataType=fund"
+            "ishares-russell-2000-etf/latest-holdings.csv"
         )
-        resp = req.get(url, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
+        resp = req.get(
+            url,
+            timeout=20,
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/120.0.0.0 Safari/537.36"
+                )
+            },
+        )
         if resp.status_code != 200 or len(resp.text) < 1000:
-            raise ValueError("resposta vazia ou inválida")
+            raise ValueError(f"resposta vazia ou inválida (status {resp.status_code})")
 
         lines = resp.text.splitlines()
         start = next(i for i, l in enumerate(lines) if l.startswith("Ticker"))
