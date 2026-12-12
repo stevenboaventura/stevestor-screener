@@ -1351,11 +1351,14 @@ def save_to_supabase(results: list[dict], scan_date: date):
     total_inserted = 0
     for i in range(0, len(rows), batch_size):
         batch = rows[i : i + batch_size]
-        resp = req.post(url, headers=headers, json=batch)
-        if resp.status_code in (200, 201):
-            total_inserted += len(batch)
-        else:
-            log.error(f"Erro Supabase batch {i}: {resp.status_code} — {resp.text[:200]}")
+        try:
+            resp = req.post(url, headers=headers, json=batch, timeout=30)
+            if resp.status_code in (200, 201):
+                total_inserted += len(batch)
+            else:
+                log.error(f"Erro Supabase batch {i}: {resp.status_code} — {resp.text[:200]}")
+        except req.exceptions.RequestException as e:
+            log.error(f"Erro de rede ao gravar batch {i} no Supabase: {e}")
 
     log.info(f"Gravados {total_inserted}/{len(rows)} resultados no Supabase")
     return True
