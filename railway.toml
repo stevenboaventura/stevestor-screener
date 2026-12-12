@@ -1,0 +1,8 @@
+[build]
+builder = "dockerfile"
+
+[deploy]
+# Corre semanalmente aos sábados às 07:00 UTC (~08:00 em Lisboa no inverno,
+# ~07:00 no horário de verão). Cron do Railway é sempre em UTC.
+cronSchedule = "0 7 * * 6"
+startCommand = "python screener.py"
