@@ -1318,7 +1318,7 @@ def save_to_supabase(results: list[dict], scan_date: date):
         "Content-Type": "application/json",
         "Prefer": "resolution=merge-duplicates",
     }
-    url = f"{SUPABASE_URL}/rest/v1/screener_results"
+    url = f"{SUPABASE_URL}/rest/v1/screener_results?on_conflict=ticker,scan_date"
 
     rows = []
     for r in results:
